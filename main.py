@@ -55,7 +55,7 @@ DB_TABLE_SCHEMA = os.getenv(
     """
     CREATE TABLE IF NOT EXISTS tracker (
         info_hash CHAR(20) NOT NULL,
-        ip CHAR(8) NOT NULL,
+        ip VARCHAR(32) NOT NULL,
         port INTEGER NOT NULL DEFAULT 0,
         left INTEGER DEFAULT 0,
         update_time INTEGER NOT NULL DEFAULT 0,
@@ -143,19 +143,45 @@ logging.basicConfig(level=getattr(logging, LOGGING_LEVEL.upper()), handlers=hand
 logger = logging.getLogger(__name__)
 logger.info("Логирование инициализировано")
 
+# --- Утилиты для работы с IP (IPv4 + IPv6) ---
+
+SQLITE_INT_MAX = 2**63 - 1
+
 
 def normalize_ip(ip):
+    """Приводит IP к канонической строке. IPv4-mapped IPv6 (::ffff:1.2.3.4)
+    схлопывается в обычный IPv4, чтобы сравнение с прокси/блоклистом работало."""
     try:
         obj = ipaddress.ip_address(ip)
         if isinstance(obj, ipaddress.IPv6Address) and obj.ipv4_mapped:
-            return str(obj.ipv4_mapped)  # ::ffff:1.2.3.4 -> 1.2.3.4
+            return str(obj.ipv4_mapped)
         return str(obj)
     except (ValueError, TypeError):
         return ip
 
 
+def safe_int(value, default=0, max_val=SQLITE_INT_MAX):
+    """Парсит int, зажимая значение в диапазон SQLite INTEGER.
+    Некоторые клиенты шлют left=2^64-1 как «размер неизвестен»."""
+    try:
+        return max(0, min(int(value), max_val))
+    except (ValueError, TypeError):
+        return default
+
+
+def normalize_port(value):
+    """Валидирует порт: 0..65535, иначе None."""
+    try:
+        port = int(value)
+    except (ValueError, TypeError):
+        return None
+    return port if 0 <= port <= 0xFFFF else None
+
+
 mode = TRACKER_MODE
-TRUSTED_PROXIES = [normalize_ip(ip.strip()) for ip in TRACKER_TRUSTED_PROXIES]
+TRUSTED_PROXIES = [
+    normalize_ip(ip.strip()) for ip in TRACKER_TRUSTED_PROXIES if ip.strip()
+]
 logger.info(f"Режим работы: {mode}")
 logger.info(f"Доверенные прокси: {TRUSTED_PROXIES}")
 
@@ -320,15 +346,9 @@ def announce():
                 bencode({"failure reason": "Invalid info_hash"}), mimetype="text/plain"
             )
 
-        try:
-            port = int(request.args.get("port", 0))
-        except ValueError:
-            port = 0
-
-        if not 0 <= port <= 0xFFFF:
-            logger.warning(
-                f"Получен некорректный порт от {request.remote_addr}: {port}"
-            )
+        port = normalize_port(request.args.get("port", 0))
+        if port is None:
+            logger.warning(f"Получен некорректный порт от {request.remote_addr}")
             return Response(
                 bencode({"failure reason": "Invalid port"}), mimetype="text/plain"
             )
@@ -349,12 +369,14 @@ def announce():
             )
 
         event = request.args.get("event", "")
-        uploaded = int(request.args.get("uploaded", 0))
-        downloaded = int(request.args.get("downloaded", 0))
-        left = int(request.args.get("left", 0))
-        compact = int(request.args.get("compact", 0))
-        no_peer_id = int(request.args.get("no_peer_id", 0))
-        numwant = min(int(request.args.get("numwant", tr_cfg.numwant)), 200)
+        uploaded = safe_int(request.args.get("uploaded", 0))
+        downloaded = safe_int(request.args.get("downloaded", 0))
+        left = safe_int(request.args.get("left", 0))
+        compact = safe_int(request.args.get("compact", 0))
+        no_peer_id = safe_int(request.args.get("no_peer_id", 0))
+        numwant = min(
+            max(safe_int(request.args.get("numwant", tr_cfg.numwant)), 0), 200
+        )
 
         encoded_ip = encode_ip(ip)
         db.query(
@@ -396,7 +418,7 @@ def announce():
             output["peers6"] = peers6
 
         logger.debug(
-            f"Отправлен ответ для {ip}:{port}, peers4: {len(peers4)}, peers6: {len(peers6)}, complete: {complete}, incomplete: {incomplete}"
+            f"Отправлен ответ для {ip}:{port}, peers: {len(peers4)}, peers6: {len(peers6)}, complete: {complete}, incomplete: {incomplete}"
         )
         return Response(bencode(output), mimetype="text/plain")
 
@@ -569,7 +591,7 @@ def stats():
 @login_required
 def all_peers():
     try:
-        page = int(request.args.get("page", 1))
+        page = max(safe_int(request.args.get("page", 1), default=1), 1)
         per_page = 20
         offset = (page - 1) * per_page
 
