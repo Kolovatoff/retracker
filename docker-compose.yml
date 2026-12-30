@@ -1,9 +1,7 @@
-version: '3.8'
-
 services:
   tracker:
     build:
-      context: https://github.com/Makar-aka/retracker.git
+      context: .
       dockerfile: Dockerfile
     container_name: tracker
     restart: unless-stopped
